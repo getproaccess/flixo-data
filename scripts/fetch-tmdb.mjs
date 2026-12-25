@@ -1,6 +1,7 @@
 /**
- * FLIXO Auto-Updater — Fetches fresh TMDB data every 6 hours into data.json
- * Zero npm dependencies (uses Node.js 20+ built-in fetch).
+ * FLIXO Auto-Updater v3 — Fetches fresh TMDB Movies, Upcoming, TV Shows
+ * + Full Credits (Director, Stars, Top Cast) every 6 hours into data.json
+ * Zero npm dependencies (Node.js 20+ built-in fetch).
  */
 import fs from "node:fs";
 
@@ -22,7 +23,7 @@ const GENRE_MAP = {
 function cleanItem(raw, type) {
   const dateStr = raw.release_date || raw.first_air_date || "";
   const year = dateStr ? dateStr.slice(0, 4) : "2026";
-  const genres = (raw.genre_ids || []).map((id) => GENRE_MAP[id]).filter(Boolean).slice(0, 3);
+  const genres = (raw.genre_ids || []).map((id) => GENRE_MAP[id]).filter(Boolean).slice(0, 4);
   return {
     id: raw.id,
     media_type: type,
@@ -45,30 +46,124 @@ async function fetchPages(endpoint, pages, type) {
   const list = [];
   for (let p = 1; p <= pages; p++) {
     const url = `https://api.themoviedb.org/3/${endpoint}${sep}api_key=${encodeURIComponent(API_KEY)}&language=en-US&page=${p}`;
-    const res = await fetch(url);
-    if (!res.ok) {
-      console.warn(`Warning: ${endpoint} page ${p} returned ${res.status}`);
-      continue;
-    }
-    const data = await res.json();
-    for (const item of data.results || []) {
-      if (!item.poster_path) continue;
-      if (seen.has(item.id)) continue;
-      seen.add(item.id);
-      list.push(cleanItem(item, type));
+    try {
+      const res = await fetch(url);
+      if (!res.ok) {
+        console.warn(`Warning: ${endpoint} page ${p} returned ${res.status}`);
+        continue;
+      }
+      const data = await res.json();
+      for (const item of data.results || []) {
+        if (!item.poster_path) continue;
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        list.push(cleanItem(item, type));
+      }
+    } catch (err) {
+      console.warn(`Fetch error for ${endpoint} page ${p}:`, err.message);
     }
   }
   return list;
 }
 
+async function fetchCreditsForItem(type, id) {
+  try {
+    if (type === "tv") {
+      const url = `https://api.themoviedb.org/3/tv/${id}?api_key=${encodeURIComponent(API_KEY)}&language=en-US&append_to_response=credits`;
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const d = await res.json();
+      const creators = (d.created_by || []).map((c) => c.name).filter(Boolean);
+      const crew = (d.credits && d.credits.crew) || [];
+      const crewDirs = crew
+        .filter((c) => c.job === "Director" || c.job === "Executive Producer")
+        .map((c) => c.name)
+        .filter(Boolean);
+      const directors = [...new Set([...creators, ...crewDirs])].slice(0, 2);
+      const rawCast = (d.credits && d.credits.cast) || [];
+      const stars = rawCast.slice(0, 5).map((a) => a.name).filter(Boolean);
+      const cast = rawCast.slice(0, 10).map((a) => ({
+        n: a.name || "",
+        r: a.character || "",
+        p: a.profile_path || ""
+      })).filter((a) => a.n);
+      return {
+        d: directors.join(", "),
+        s: stars,
+        c: cast
+      };
+    } else {
+      const url = `https://api.themoviedb.org/3/movie/${id}/credits?api_key=${encodeURIComponent(API_KEY)}&language=en-US`;
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const d = await res.json();
+      const crew = d.crew || [];
+      const directors = [...new Set(crew.filter((c) => c.job === "Director").map((c) => c.name).filter(Boolean))].slice(0, 2);
+      const rawCast = d.cast || [];
+      const stars = rawCast.slice(0, 5).map((a) => a.name).filter(Boolean);
+      const cast = rawCast.slice(0, 10).map((a) => ({
+        n: a.name || "",
+        r: a.character || "",
+        p: a.profile_path || ""
+      })).filter((a) => a.n);
+      return {
+        d: directors.join(", "),
+        s: stars,
+        c: cast
+      };
+    }
+  } catch (e) {
+    return null;
+  }
+}
+
+async function fetchAllCredits(allLists) {
+  const uniqueMap = new Map();
+  for (const list of allLists) {
+    for (const item of list) {
+      const key = `${item.media_type}_${item.id}`;
+      if (!uniqueMap.has(key)) {
+        uniqueMap.set(key, { type: item.media_type, id: item.id, key });
+      }
+    }
+  }
+
+  const entries = Array.from(uniqueMap.values());
+  console.log(`Fetching credits (Director, Stars, Cast) for ${entries.length} unique titles...`);
+
+  const creditsMap = {};
+  const BATCH_SIZE = 15;
+  for (let i = 0; i < entries.length; i += BATCH_SIZE) {
+    const batch = entries.slice(i, i + BATCH_SIZE);
+    const results = await Promise.all(
+      batch.map(async (entry) => {
+        const info = await fetchCreditsForItem(entry.type, entry.id);
+        return { key: entry.key, info };
+      })
+    );
+    for (const r of results) {
+      if (r.info && (r.info.d || (r.info.s && r.info.s.length) || (r.info.c && r.info.c.length))) {
+        creditsMap[r.key] = r.info;
+      }
+    }
+    if (i + BATCH_SIZE < entries.length) {
+      await new Promise((resolve) => setTimeout(resolve, 90));
+    }
+  }
+  return creditsMap;
+}
+
 async function main() {
-  console.log("Fetching latest TMDB catalog for FLIXO...");
+  console.log("Fetching latest TMDB catalog for FLIXO v3...");
+  const today = new Date().toISOString().slice(0, 10);
+
   const [
     trending,
     now_playing,
     popular,
     top_rated,
-    new_releases,
+    upcomingRaw,
+    newReleasesRaw,
     tv_popular,
     tv_top_rated,
     action_scifi,
@@ -79,10 +174,38 @@ async function main() {
     fetchPages("movie/popular", 4, "movie"),
     fetchPages("movie/top_rated", 4, "movie"),
     fetchPages("movie/upcoming", 3, "movie"),
+    fetchPages(`discover/movie?sort_by=primary_release_date.desc&vote_count.gte=20&primary_release_date.lte=${today}`, 3, "movie"),
     fetchPages("tv/popular", 3, "tv"),
     fetchPages("tv/top_rated", 3, "tv"),
     fetchPages("discover/movie?with_genres=28,878&sort_by=popularity.desc", 3, "movie"),
     fetchPages("discover/movie?with_genres=16,10751&sort_by=popularity.desc", 3, "movie")
+  ]);
+
+  // Prioritize genuine upcoming / future-dated movies, fallback cleanly to new releases
+  const futureUpcoming = upcomingRaw.filter((m) => m.release_date && m.release_date >= today);
+  const upcomingMerged = [];
+  const upSeen = new Set();
+  for (const item of [...futureUpcoming, ...upcomingRaw, ...newReleasesRaw, ...now_playing]) {
+    if (!upSeen.has(item.id)) {
+      upSeen.add(item.id);
+      upcomingMerged.push(item);
+    }
+    if (upcomingMerged.length >= 60) break;
+  }
+
+  const new_releases = newReleasesRaw.length >= 15 ? newReleasesRaw : now_playing;
+
+  const credits = await fetchAllCredits([
+    trending,
+    now_playing,
+    popular,
+    top_rated,
+    upcomingMerged,
+    new_releases,
+    tv_popular,
+    tv_top_rated,
+    action_scifi,
+    animation
   ]);
 
   const payload = {
@@ -93,17 +216,21 @@ async function main() {
     popular,
     top_rated,
     new_releases,
+    upcoming: upcomingMerged,
     tv_popular,
     tv_top_rated,
     action_scifi,
-    animation
+    animation,
+    credits
   };
 
   fs.writeFileSync("data.json", JSON.stringify(payload));
+  const kb = (fs.statSync("data.json").size / 1024).toFixed(1);
   console.log(
-    `Done! Saved data.json (${(fs.statSync("data.json").size / 1024).toFixed(1)} KB) — ` +
+    `Done! Saved data.json (${kb} KB) — ` +
     `Trending:${trending.length}, NowPlaying:${now_playing.length}, Popular:${popular.length}, ` +
-    `TopRated:${top_rated.length}, New:${new_releases.length}, TV:${tv_popular.length}`
+    `TopRated:${top_rated.length}, New:${new_releases.length}, Upcoming:${upcomingMerged.length}, ` +
+    `TV:${tv_popular.length}, Credits:${Object.keys(credits).length}`
   );
 }
 
