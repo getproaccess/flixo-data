@@ -1,7 +1,7 @@
 /**
- * FLIXO Auto-Updater v3 — Fetches fresh TMDB Movies, Upcoming, TV Shows
- * + Full Credits (Director, Stars, Top Cast) every 6 hours into data.json
- * Zero npm dependencies (Node.js 20+ built-in fetch).
+ * FLIXO Auto-Updater v4 — Fetches fresh TMDB Movies, Upcoming, TV Shows,
+ * Official YouTube Trailers + Full Credits (Director, Stars, Top Cast)
+ * every 6 hours into data.json. Zero npm dependencies (Node.js 20+ fetch).
  */
 import fs from "node:fs";
 
@@ -40,6 +40,20 @@ function cleanItem(raw, type) {
   };
 }
 
+function pickBestTrailerKey(videosObj) {
+  const list = (videosObj && Array.isArray(videosObj.results)) ? videosObj.results : [];
+  const yt = list.filter((v) => v && v.site === "YouTube" && v.key);
+  if (!yt.length) return "";
+  const best =
+    yt.find((v) => v.type === "Trailer" && v.official) ||
+    yt.find((v) => v.type === "Trailer") ||
+    yt.find((v) => v.type === "Teaser" && v.official) ||
+    yt.find((v) => v.type === "Teaser") ||
+    yt.find((v) => v.type === "Clip") ||
+    yt[0];
+  return best ? String(best.key) : "";
+}
+
 async function fetchPages(endpoint, pages, type) {
   const sep = endpoint.includes("?") ? "&" : "?";
   const seen = new Set();
@@ -66,58 +80,47 @@ async function fetchPages(endpoint, pages, type) {
   return list;
 }
 
-async function fetchCreditsForItem(type, id) {
+async function fetchDetailsForItem(type, id) {
   try {
+    const url = `https://api.themoviedb.org/3/${type}/${id}?api_key=${encodeURIComponent(API_KEY)}&language=en-US&append_to_response=credits,videos`;
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const d = await res.json();
+    const trailerKey = pickBestTrailerKey(d.videos);
+    const crew = (d.credits && d.credits.crew) || [];
+    const rawCast = (d.credits && d.credits.cast) || [];
+
+    let directors = [];
     if (type === "tv") {
-      const url = `https://api.themoviedb.org/3/tv/${id}?api_key=${encodeURIComponent(API_KEY)}&language=en-US&append_to_response=credits`;
-      const res = await fetch(url);
-      if (!res.ok) return null;
-      const d = await res.json();
       const creators = (d.created_by || []).map((c) => c.name).filter(Boolean);
-      const crew = (d.credits && d.credits.crew) || [];
       const crewDirs = crew
         .filter((c) => c.job === "Director" || c.job === "Executive Producer")
         .map((c) => c.name)
         .filter(Boolean);
-      const directors = [...new Set([...creators, ...crewDirs])].slice(0, 2);
-      const rawCast = (d.credits && d.credits.cast) || [];
-      const stars = rawCast.slice(0, 5).map((a) => a.name).filter(Boolean);
-      const cast = rawCast.slice(0, 10).map((a) => ({
-        n: a.name || "",
-        r: a.character || "",
-        p: a.profile_path || ""
-      })).filter((a) => a.n);
-      return {
-        d: directors.join(", "),
-        s: stars,
-        c: cast
-      };
+      directors = [...new Set([...creators, ...crewDirs])].slice(0, 2);
     } else {
-      const url = `https://api.themoviedb.org/3/movie/${id}/credits?api_key=${encodeURIComponent(API_KEY)}&language=en-US`;
-      const res = await fetch(url);
-      if (!res.ok) return null;
-      const d = await res.json();
-      const crew = d.crew || [];
-      const directors = [...new Set(crew.filter((c) => c.job === "Director").map((c) => c.name).filter(Boolean))].slice(0, 2);
-      const rawCast = d.cast || [];
-      const stars = rawCast.slice(0, 5).map((a) => a.name).filter(Boolean);
-      const cast = rawCast.slice(0, 10).map((a) => ({
-        n: a.name || "",
-        r: a.character || "",
-        p: a.profile_path || ""
-      })).filter((a) => a.n);
-      return {
-        d: directors.join(", "),
-        s: stars,
-        c: cast
-      };
+      directors = [...new Set(crew.filter((c) => c.job === "Director").map((c) => c.name).filter(Boolean))].slice(0, 2);
     }
+
+    const stars = rawCast.slice(0, 5).map((a) => a.name).filter(Boolean);
+    const cast = rawCast.slice(0, 10).map((a) => ({
+      n: a.name || "",
+      r: a.character || "",
+      p: a.profile_path || ""
+    })).filter((a) => a.n);
+
+    return {
+      d: directors.join(", "),
+      s: stars,
+      c: cast,
+      t: trailerKey
+    };
   } catch (e) {
     return null;
   }
 }
 
-async function fetchAllCredits(allLists) {
+async function fetchAllCreditsAndTrailers(allLists) {
   const uniqueMap = new Map();
   for (const list of allLists) {
     for (const item of list) {
@@ -129,7 +132,7 @@ async function fetchAllCredits(allLists) {
   }
 
   const entries = Array.from(uniqueMap.values());
-  console.log(`Fetching credits (Director, Stars, Cast) for ${entries.length} unique titles...`);
+  console.log(`Fetching credits & official trailers for ${entries.length} unique titles...`);
 
   const creditsMap = {};
   const BATCH_SIZE = 15;
@@ -137,12 +140,12 @@ async function fetchAllCredits(allLists) {
     const batch = entries.slice(i, i + BATCH_SIZE);
     const results = await Promise.all(
       batch.map(async (entry) => {
-        const info = await fetchCreditsForItem(entry.type, entry.id);
+        const info = await fetchDetailsForItem(entry.type, entry.id);
         return { key: entry.key, info };
       })
     );
     for (const r of results) {
-      if (r.info && (r.info.d || (r.info.s && r.info.s.length) || (r.info.c && r.info.c.length))) {
+      if (r.info && (r.info.d || (r.info.s && r.info.s.length) || (r.info.c && r.info.c.length) || r.info.t)) {
         creditsMap[r.key] = r.info;
       }
     }
@@ -154,7 +157,7 @@ async function fetchAllCredits(allLists) {
 }
 
 async function main() {
-  console.log("Fetching latest TMDB catalog for FLIXO v3...");
+  console.log("Fetching latest TMDB catalog + trailers for FLIXO v4...");
   const today = new Date().toISOString().slice(0, 10);
 
   const [
@@ -181,7 +184,6 @@ async function main() {
     fetchPages("discover/movie?with_genres=16,10751&sort_by=popularity.desc", 3, "movie")
   ]);
 
-  // Prioritize genuine upcoming / future-dated movies, fallback cleanly to new releases
   const futureUpcoming = upcomingRaw.filter((m) => m.release_date && m.release_date >= today);
   const upcomingMerged = [];
   const upSeen = new Set();
@@ -195,7 +197,7 @@ async function main() {
 
   const new_releases = newReleasesRaw.length >= 15 ? newReleasesRaw : now_playing;
 
-  const credits = await fetchAllCredits([
+  const credits = await fetchAllCreditsAndTrailers([
     trending,
     now_playing,
     popular,
@@ -207,6 +209,8 @@ async function main() {
     action_scifi,
     animation
   ]);
+
+  const trailerCount = Object.values(credits).filter((c) => c && c.t).length;
 
   const payload = {
     updated_at: new Date().toISOString(),
@@ -230,7 +234,7 @@ async function main() {
     `Done! Saved data.json (${kb} KB) — ` +
     `Trending:${trending.length}, NowPlaying:${now_playing.length}, Popular:${popular.length}, ` +
     `TopRated:${top_rated.length}, New:${new_releases.length}, Upcoming:${upcomingMerged.length}, ` +
-    `TV:${tv_popular.length}, Credits:${Object.keys(credits).length}`
+    `TV:${tv_popular.length}, Credits:${Object.keys(credits).length}, Trailers:${trailerCount}`
   );
 }
 
