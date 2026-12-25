@@ -1,0 +1,35 @@
+name: Update FLIXO TMDB Data
+
+on:
+  schedule:
+    # Auto-updates every 6 hours
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-catalog:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Fetch latest TMDB movies & TV shows
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: node scripts/fetch-tmdb.mjs
+
+      - name: Commit updated data.json
+        run: |
+          git config user.name "FLIXO Auto Bot"
+          git config user.email "bot@flixo.info"
+          git add data.json
+          git diff --staged --quiet || git commit -m "chore: auto-update TMDB catalog"
+          git push
